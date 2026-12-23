@@ -5,6 +5,10 @@
 #include <filesystem>
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <cstdint>
+#include <cstdlib>
+#include <cctype>
 
 #include <GLFW/glfw3.h>
 #include <GL/gl.h>
@@ -12,318 +16,452 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
-
 #include "mp3imgui.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb/stb_image.h>
 
 namespace fs = std::filesystem;
 
-static char path_buf[2048] = "";
-static char folder_buf[2048] = "";
+// ---- State ----
+static std::vector<std::string> playlist;
+static int current_index = -1, selected = -1;
+static bool repeat_all = false, repeat_one = false, shuffle = false;
+static char path_buf[2048] = "", folder_buf[2048] = "";
 static std::string status_msg;
-//static bool show_demo = false;
+static GLuint cover_tex = 0;
+static int cover_w = 0, cover_h = 0;
 
-static std::string run_zenity(const char* args) {
+static const std::vector<std::string> audio_exts = {
+    ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".mp4"
+};
+
+// ---- Cover art ----
+static GLuint load_texture(const unsigned char* data, int size)
+{
+    unsigned char* pixels = stbi_load_from_memory(
+        data, size, &cover_w, &cover_h, nullptr, 4
+    );
+    if (!pixels) return 0;
+
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, cover_w, cover_h,
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+
+    stbi_image_free(pixels);
+    return tex;
+}
+
+static GLuint load_cover(const std::string& path)
+{
+    std::ifstream f(path, std::ios::binary);
+    unsigned char hdr[10];
+
+    if (!f.read((char*)hdr, 10) ||
+        std::memcmp(hdr, "ID3", 3) != 0)
+        return 0;
+
+    uint32_t size = ((hdr[6] & 127) << 21) |
+                    ((hdr[7] & 127) << 14) |
+                    ((hdr[8] & 127) << 7) | (hdr[9] & 127);
+
+    std::vector<unsigned char> tag(size);
+    if (!f.read((char*)tag.data(), size)) return 0;
+
+    for (size_t i = 0; i + 10 <= tag.size();)
+    {
+        if (!tag[i]) break;
+
+        std::string id((char*)&tag[i], 4);
+        const auto* b = &tag[i + 4];
+
+        uint32_t n = hdr[3] == 4
+            ? ((b[0] & 127) << 21) | ((b[1] & 127) << 14) |
+              ((b[2] & 127) << 7) | (b[3] & 127)
+            : (uint32_t(b[0]) << 24) | (b[1] << 16) |
+              (b[2] << 8) | b[3];
+
+        i += 10;
+        if (!n || n > tag.size() - i) break;
+
+        if (id == "APIC" && n > 3)
+        {
+            const auto* p = &tag[i];
+            const auto* end = p + n;
+            unsigned char enc = *p++;
+
+            while (p < end && *p) ++p;
+            if (end - p < 2) return 0;
+            p += 2; // MIME terminator and picture type
+
+            if (enc == 1 || enc == 2) {
+                while (p + 1 < end && (p[0] || p[1])) p += 2;
+                if (end - p < 2) return 0;
+                p += 2;
+            } else {
+                while (p < end && *p) ++p;
+                if (p < end) ++p;
+            }
+
+            if (p < end) return load_texture(p, (int)(end - p));
+        }
+        i += n;
+    }
+    return 0;
+}
+
+static void clear_cover()
+{
+    if (cover_tex) glDeleteTextures(1, &cover_tex);
+    cover_tex = 0;
+}
+
+// ---- File management ----
+static std::string run_zenity(const char* args)
+{
     std::string cmd = std::string("zenity ") + args + " 2>/dev/null";
     FILE* f = popen(cmd.c_str(), "r");
     if (!f) return "";
+
     char buf[4096];
     std::string out;
     while (fgets(buf, sizeof(buf), f)) out += buf;
     pclose(f);
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
+        out.pop_back();
+
     return out;
 }
 
-// ---- playlist state 
-static std::vector<std::string> playlist;
-static int current_index = -1;
-static bool repeat_all = false;//stays unchecked at init
-static bool repeat_one = false;
-static bool shuffle = false;
-static int selected = -1;
-//supported file types
-static const std::vector<std::string> audio_exts = {
-    ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma"
-};
-
-static bool is_audio_file(const fs::path& p) {
+static bool is_audio_file(const fs::path& p)
+{
     std::string ext = p.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-    return std::find(audio_exts.begin(), audio_exts.end(), ext) != audio_exts.end();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+        [](unsigned char c) { return std::tolower(c); });
+
+    return std::find(audio_exts.begin(), audio_exts.end(), ext)
+           != audio_exts.end();
 }
 
-static void play_index(int idx) {
+// ---- Playback ----
+static void play_index(int idx)
+{
     if (idx < 0 || idx >= (int)playlist.size()) return;
+
     current_index = idx;
     mp3::load(playlist[idx]);
     mp3::play();
+
+    clear_cover();
+    cover_tex = load_cover(playlist[idx]);
 }
 
-static void next_track() {
-    if (playlist.empty()) return;
-    if (repeat_one) { play_index(current_index); return; }
+static void next_track()
+{
     int n = (int)playlist.size();
-    int next = current_index;
-    if (shuffle) {
-        if (n > 1) do { next = rand() % n; } while (next == current_index);
-    } else {
-        next = current_index + 1;
-        if (next >= n) {
-            if (repeat_all) next = 0; else { mp3::stop(); return; }
-        }
+    if (!n) return;
+
+    if (repeat_one && current_index >= 0) {
+        play_index(current_index);
+        return;
     }
+
+    int next = current_index + 1;
+
+    if (shuffle && n > 1) {
+        do { next = rand() % n; } while (next == current_index);
+    } else if (next >= n) {
+        if (!repeat_all) {
+            mp3::stop();
+            return;
+        }
+        next = 0;
+    }
+
     play_index(next);
 }
 
-static void prev_track() {
+static void prev_track()
+{
     if (playlist.empty()) return;
-    int n = (int)playlist.size();
+
     int prev = current_index - 1;
-    if (prev < 0) prev = repeat_all ? n - 1 : 0;
+    if (prev < 0)
+        prev = repeat_all ? (int)playlist.size() - 1 : 0;
+
     play_index(prev);
 }
 
-static void drop_callback(GLFWwindow*, int count, const char** paths) {
-    for (int i = 0; i < count; i++) {
-        if (!paths[i]) continue;
-        fs::path p(paths[i]);
-        if (fs::is_directory(p)) {
-            for (auto& e : fs::recursive_directory_iterator(p)) {
-                if (e.is_regular_file() && is_audio_file(e.path()))
-                    playlist.push_back(e.path().string());
+static void add_path(const fs::path& p)
+{
+    std::error_code ec;
+    int added = 0;
+
+    if (fs::is_directory(p, ec)) {
+        fs::recursive_directory_iterator it(
+            p, fs::directory_options::skip_permission_denied, ec
+        ), end;
+
+        for (; it != end; it.increment(ec)) {
+            if (ec) break;
+            if (it->is_regular_file(ec) && is_audio_file(it->path())) {
+                playlist.push_back(it->path().string());
+                ++added;
             }
-        } else if (is_audio_file(p)) {
-            playlist.push_back(p.string());
         }
+    } else if (fs::is_regular_file(p, ec) && is_audio_file(p)) {
+        playlist.push_back(p.string());
+        ++added;
     }
+
+    status_msg = "Added " + std::to_string(added) + " track(s).";
     if (current_index < 0 && !playlist.empty()) play_index(0);
 }
-//func that renders ui and its pretty obvious it does lol its in the name
-void render_ui()
+
+static void drop_callback(GLFWwindow*, int count, const char** paths)
 {
-    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    for (int i = 0; i < count; ++i)
+        if (paths[i]) add_path(paths[i]);
+}
+
+// ---- Navbar ----
+static void render_navbar()
+{
+    float spacing = ImGui::GetStyle().ItemSpacing.x;
+    float width = (ImGui::GetContentRegionAvail().x - spacing * 4) / 5;
+    ImVec2 size(width, 36);
+
+    auto toggle = [&](const char* label, bool& state)
+    {
+        bool active = state;
+        if (active)
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                                  ImVec4(0.2f, 0.55f, 0.35f, 1));
+        if (ImGui::Button(label, size)) state = !state;
+        if (active) ImGui::PopStyleColor();
+    };
+
+    toggle("Shuffle", shuffle);
+    ImGui::SameLine();
+
+    if (ImGui::Button("<<", size)) prev_track();
+    ImGui::SameLine();
+
+    ImGui::PushStyleColor(ImGuiCol_Button,
+                          ImVec4(0.2f, 0.45f, 0.75f, 1));
+
+    if (mp3::is_playing()) {
+        if (ImGui::Button("Pause", size)) mp3::pause();
+    } else {
+        if (ImGui::Button("Play", size)) {
+            if (mp3::is_loaded()) mp3::play();
+            else if (!playlist.empty())
+                play_index(current_index >= 0 ? current_index : 0);
+        }
+    }
+
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+
+    if (ImGui::Button(">>", size)) next_track();
+    ImGui::SameLine();
+
+    toggle("Repeat", repeat_all);
+}
+
+// ---- UI ----
+static void render_ui()
+{
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
 
-    constexpr ImGuiWindowFlags flags =
+    ImGui::Begin("Msync", nullptr,
         ImGuiWindowFlags_NoResize |
         ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoCollapse |
-        ImGuiWindowFlags_NoTitleBar;
+        ImGuiWindowFlags_NoTitleBar);
 
-    ImGui::Begin("Msync", nullptr, flags);
+    ImGui::TextDisabled("V1.1.0");
+    ImGui::Separator();
 
-    //ImGui::Text("");
-    ImGui::Separator();
-    ImGui::TextDisabled("V1.0.0");
-    ImGui::Separator();
-    // ---- add files / folders ----
+    // File selection
+    static int mode = 1;
+    const char* modes[] = {"Input path", "Files"};
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.55f);
-    ImGui::InputText("File", path_buf, sizeof(path_buf));
-    ImGui::SameLine();
-    // if (ImGui::Button("Browse...##file")) {
-    //     std::string p = run_zenity("--file-selection --title=\"Select audio file\"");
-    //     if (!p.empty()) std::strncpy(path_buf, p.c_str(), sizeof(path_buf) - 1);
-    // }
-    ImGui::SameLine();
-    if (ImGui::Button("Files")) {
-        std::string p = run_zenity("--file-selection --title=\"Select audio file\"");
-        if (!p.empty()) {
-            playlist.push_back(p);
-            play_index((int)playlist.size() - 1);
+    ImGui::Combo("Files", &mode, modes, 2);
+
+    if (mode == 0)
+    {
+        ImGui::InputText("File", path_buf, sizeof(path_buf));
+        ImGui::SameLine();
+        if (ImGui::Button("Add File")) {
+            add_path(path_buf);
+            path_buf[0] = '\0';
         }
-    }
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.55f);
-    ImGui::InputText("Folder", folder_buf, sizeof(folder_buf));
-    ImGui::SameLine();
-    if (ImGui::Button("Browse")) {
-        std::string p = run_zenity("--file-selection --directory --title=\"Select music folder\"");
-        if (!p.empty()) std::strncpy(folder_buf, p.c_str(), sizeof(folder_buf) - 1);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Add Folder")) {
-        if (folder_buf[0]) {
-            fs::path d(folder_buf);
-            std::error_code ec;
-            if (fs::is_directory(d, ec)) {
-                int added = 0;
-                try {
-                    for (auto& e : fs::recursive_directory_iterator(d, fs::directory_options::skip_permission_denied)) {
-                        if (e.is_regular_file(ec) && is_audio_file(e.path())) {
-                            playlist.push_back(e.path().string());
-                            added++;
-                        }
-                    }
-                } catch (const std::exception& ex) {
-                    status_msg = std::string("Scan failed: ") + ex.what();
-                    added = -1;
-                }
-                if (added >= 0) {
-                    if (current_index < 0 && !playlist.empty()) play_index(0);
-                    status_msg = "Added " + std::to_string(added) + " track(s) from folder.";
-                }
-            } else {
-                status_msg = "Not valid";
-            }
+
+        ImGui::InputText("Folder", folder_buf, sizeof(folder_buf));
+        ImGui::SameLine();
+        if (ImGui::Button("Add Folder")) {
+            add_path(folder_buf);
             folder_buf[0] = '\0';
-        } else {
-            status_msg = "Enter a folder path first.";
         }
     }
-    if (!status_msg.empty()) ImGui::TextColored(ImVec4(0.8f, 0.9f, 0.3f, 1.0f), "%s", status_msg.c_str());
-    //ImGui::TextDisabled("Tip: drag & drop files or folders onto the window or select files");
+    else
+    {
+        if (ImGui::Button("Select File")) {
+            auto p = run_zenity("--file-selection --title=\"Select audio file\"");
+            if (!p.empty()) add_path(p);
+        }
 
+        ImGui::SameLine();
+
+        if (ImGui::Button("Browse Folder")) {
+            auto p = run_zenity("--file-selection --directory --title=\"Select music folder\"");
+            if (!p.empty()) add_path(p);
+        }
+    }
+
+    if (!status_msg.empty())
+        ImGui::TextColored(ImVec4(0.8f, 0.9f, 0.3f, 1),
+                           "%s", status_msg.c_str());
+
+    // Navigation bar
     ImGui::Spacing();
     ImGui::Separator();
+    render_navbar();
+    ImGui::Separator();
 
-    // ---- now playing ----
+    // Now playing
     if (mp3::is_loading()) {
-        ImGui::Text("Loading: %s", mp3::title().empty() ? "..." : mp3::title().c_str());
+        ImGui::Text("Loading...");
     } else if (mp3::is_loaded()) {
+        if (cover_tex) {
+            float cover_size = ImGui::GetContentRegionAvail().x * 0.25f;
+
+            ImGui::Image((ImTextureID)(intptr_t)cover_tex,
+                         ImVec2(cover_size, cover_size));
+            ImGui::SameLine();
+        }
+
+        ImGui::BeginGroup();
         ImGui::Text("Now Playing: %s", mp3::title().c_str());
 
-        double pos = mp3::position();
-        double dur = mp3::duration();
-        float fpos = (float)pos;
-        float fdur = (float)dur;
-        if (fdur <= 0.0f) fdur = 1.0f;
+        float pos = (float)mp3::position();
+        float dur = std::max(1.0f, (float)mp3::duration());
 
-        if (ImGui::SliderFloat("", &fpos, 0.0f, fdur, "%.1f s")) {
-            mp3::seek(fpos);
-        }
+        if (ImGui::SliderFloat("##seek", &pos, 0, dur, "%.1f s"))
+            mp3::seek(pos);
+
         ImGui::Text("%.1f / %.1f s", pos, dur);
-        ImGui::SameLine();
-        ImGui::Spacing();
-        if (ImGui::Button("<")) prev_track();
-        ImGui::SameLine(0.0f, 20.0f);
-        if (mp3::is_playing()) {
 
-            if (ImGui::Button("Pause")) mp3::pause();
-        } else {
-            if (ImGui::Button("play")) mp3::play();
-        }
-        ImGui::SameLine();
-        // if (ImGui::Button("stop")) mp3::stop();
-        // ImGui::SameLine();
-        if (ImGui::Button(">")) next_track();
-
-        ImGui::Spacing();
         float vol = mp3::volume();
-        if (ImGui::SliderFloat("Vol", &vol, 0.0f, 1.0f)) {
+        if (ImGui::SliderFloat("Volume", &vol, 0, 1))
             mp3::set_volume(vol);
-        }
 
-        ImGui::Checkbox("Repeat All", &repeat_all);
-        ImGui::Separator();
         ImGui::Checkbox("Repeat Once", &repeat_one);
-        ImGui::Separator();
-        ImGui::Checkbox("Shuffle", &shuffle);
+        ImGui::EndGroup();
     } else {
-        ImGui::Text("N/A");
+        ImGui::TextDisabled("No track loaded.");
     }
 
-    ImGui::Spacing();
+    // Playlist
     ImGui::Separator();
 
-    // ---- playlist ----
-    //ImGui::Text("Playlist (%d)", (int)playlist.size());
-    if (ImGui::Button("Remove Selected") && selected >= 0 && selected < (int)playlist.size()) {
+    if (ImGui::Button("Remove Selected") &&
+        selected >= 0 && selected < (int)playlist.size())
+    {
         playlist.erase(playlist.begin() + selected);
-        if (playlist.empty()) { current_index = -1; mp3::stop(); }
-        else if (selected < current_index) current_index--;
-        else if (selected == current_index) play_index(current_index < (int)playlist.size() ? current_index : 0);
+
+        if (playlist.empty()) {
+            current_index = -1;
+            mp3::stop();
+            clear_cover();
+        } else if (selected < current_index) {
+            --current_index;
+        } else if (selected == current_index) {
+            play_index(current_index < (int)playlist.size()
+                       ? current_index : 0);
+        }
+
         selected = -1;
     }
+
     ImGui::SameLine();
+
     if (ImGui::Button("Clear")) {
         playlist.clear();
-        current_index = -1;
+        current_index = selected = -1;
         mp3::stop();
-        selected = -1;
+        clear_cover();
     }
 
-    float playlist_h = ImGui::GetIO().DisplaySize.y * 0.32f;
-    if (playlist_h < 120.0f) playlist_h = 120.0f;
-    ImGui::BeginChild("PlaylistScroll", ImVec2(0, playlist_h), true);
-    for (int i = 0; i < (int)playlist.size(); i++) {
+    float height = std::max(120.0f, ImGui::GetIO().DisplaySize.y * 0.32f);
+    ImGui::BeginChild("Playlist", ImVec2(0, height), true);
+
+    for (int i = 0; i < (int)playlist.size(); ++i)
+    {
         std::string name = fs::path(playlist[i]).filename().string();
-        bool is_current = (i == current_index);
-        if (is_current) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 1.0f, 0.3f, 1.0f));
-        if (ImGui::Selectable(name.c_str(), selected == i)) selected = i;
-        if (is_current) ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) play_index(i);
-    }
-    ImGui::EndChild();
 
-    ImGui::Spacing();
+        if (i == current_index)
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 1, 0.3f, 1));
+
+        if (ImGui::Selectable(name.c_str(), selected == i))
+            selected = i;
+
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
+            play_index(i);
+
+        if (i == current_index) ImGui::PopStyleColor();
+    }
+
+    ImGui::EndChild();
     ImGui::End();
 
-    // ---- auto-advance ----
     if (mp3::finished()) {
         mp3::clear_finished();
         next_track();
     }
 }
-//where functions get called 
-//check above for the buttons and widgets
+
+// ---- Main ----
 int main(int argc, char** argv)
 {
-    if (argc > 1) {
-        std::strncpy(path_buf, argv[1], sizeof(path_buf) - 1);
-        path_buf[sizeof(path_buf) - 1] = '\0';
-    }
-
-    // Force X11 backend so window decorations (title bar / resize handles) work
-    // even when running under a Wayland session (avoids libdecor-gtk failure).
     glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
-
-    if (!glfwInit())
-    {
-        std::cerr << "GLFW initialization failed\n";
-        return 1;
-    }
+    if (!glfwInit()) return 1;
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);//right here
-    glfwWindowHint(GLFW_DECORATED, GLFW_TRUE);//
-        //its resizeable dont worry -- >
-    constexpr int window_width = 1400;
-    constexpr int window_height = 1000;
 
-    GLFWwindow* window = glfwCreateWindow(window_width, window_height, "Msync", nullptr, nullptr);
-    if (window == nullptr) {
-        std::cerr << "Window creation failed\n";
+    GLFWwindow* window = glfwCreateWindow(1000, 1000, "Msync", nullptr, nullptr);
+    if (!window) {
         glfwTerminate();
         return 1;
     }
 
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
-    glfwMaximizeWindow(window);
+    //glfwMaximizeWindow(window);
     glfwSetDropCallback(window, drop_callback);
 
     if (!mp3::init()) std::cerr << "Audio init failed\n";
-
-    if (path_buf[0] != '\0') {
-        playlist.push_back(path_buf);
-        play_index(0);
-        path_buf[0] = '\0';
-    }
+    if (argc > 1) add_path(argv[1]);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    (void)io;
     ImGui::StyleColorsDark();
 
-    // DPI scaling so text/buttons aren't tiny on high-DPI displays
-    float xscale = 1.0f, yscale = 1.0f;
-    glfwGetWindowContentScale(window, &xscale, &yscale);
-    float scale = (xscale + yscale) * 0.5f;
-    if (scale < 1.0f) scale = 1.0f;
+    float x = 1, y = 1;
+    glfwGetWindowContentScale(window, &x, &y);
+    float scale = std::max(1.0f, (x + y) * 0.5f);
     ImGui::GetStyle().ScaleAllSizes(scale);
-    io.FontGlobalScale = scale;
+    ImGui::GetIO().FontGlobalScale = scale;
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
@@ -334,17 +472,20 @@ int main(int argc, char** argv)
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
+
         render_ui();
+
         ImGui::Render();
-        int width, height;
-        glfwGetFramebufferSize(window, &width, &height);
-        glViewport(0, 0, width, height);
-        glClearColor(0.08f, 0.08f, 0.09f, 1.0f);
+        int w, h;
+        glfwGetFramebufferSize(window, &w, &h);
+        glViewport(0, 0, w, h);
+        glClearColor(0.08f, 0.08f, 0.09f, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(window);
     }
 
+    clear_cover();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
