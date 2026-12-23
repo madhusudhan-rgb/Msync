@@ -337,19 +337,20 @@ static void render_ui()
     render_navbar();
     ImGui::Separator();
 
-    // Now playing
+    // Now playing plus the art cover display
+    // has the hardcoded sizes
     if (mp3::is_loading()) {
         ImGui::Text("Loading...");
     } else if (mp3::is_loaded()) {
         if (cover_tex) {
-            float cover_size = ImGui::GetContentRegionAvail().x * 0.25f;
-
+           
             ImGui::Image((ImTextureID)(intptr_t)cover_tex,
-                         ImVec2(cover_size, cover_size));
+                         ImVec2(250, 350));
             ImGui::SameLine();
         }
-
+        
         ImGui::BeginGroup();
+        ImGui::Separator();
         ImGui::Text("Now Playing: %s", mp3::title().c_str());
 
         float pos = (float)mp3::position();
@@ -429,7 +430,7 @@ static void render_ui()
     }
 }
 
-// ---- Main ----
+// ---- Main process
 int main(int argc, char** argv)
 {
     glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
