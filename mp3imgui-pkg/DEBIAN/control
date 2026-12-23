@@ -1,0 +1,9 @@
+Package: mp3imgui
+Version: 1.0.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: MP3IMGUI Team <noreply@example.com>
+Description: MP3 player with ImGui interface
+ A simple MP3 player using Dear ImGui for the UI and OpenGL/GLFW for rendering.
+Depends: libglfw3 (>= 3.3), libgl1, libstdc++6 (>= 11)
